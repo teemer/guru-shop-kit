@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ร้านค้า</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 720px; margin: 0 auto; padding: 16px; line-height: 1.5; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 12px; margin: 12px 0; }
+  .card img { max-width: 160px; border-radius: 4px; }
+  button, input, select { font: inherit; padding: 6px 10px; }
+  form input { display: block; width: 100%; box-sizing: border-box; margin: 6px 0; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #message { color: #b00; position: sticky; top: 0; background: #fff; }
+  #cart-bar { position: sticky; bottom: 0; background: #fff; border-top: 1px solid #ddd; padding: 8px 0; }
+  form label { display: block; margin: 8px 0; }
+  footer { margin-top: 24px; font-size: .9em; color: #555; white-space: pre-line; }
+</style>
+</head>
+<body>
+<h1 id="shop-name">กำลังโหลด...</h1>
+<p id="message" role="alert"></p>
+<main id="view"></main>
+<footer id="footer"></footer>
+
+<script>
+// ใส่ค่าของร้าน (publishable key เปิดเผยได้ ห้ามใส่ secret key ในไฟล์นี้เด็ดขาด)
+const CONFIG = {
+  api: 'http://localhost:9000',
+  key: 'pk_REPLACE_ME',
+  // แสดงท้ายทุกหน้า ใช้ข้อความที่เจ้าของร้านให้มา
+  contact: 'ติดต่อร้าน: (ใส่ช่องทางติดต่อ)',
+  refundPolicy: 'การคืนเงิน: (ใส่เงื่อนไขของร้าน)',
+}
+
+const view = document.getElementById('view')
+const message = document.getElementById('message')
+let shop
+
+// ข้อความจาก API เป็นภาษาอังกฤษ แปลตาม code หรือสถานะก่อนแสดงผู้ซื้อ
+const ERRORS = {
+  insufficient_inventory: 'สินค้าเหลือไม่พอ',
+  shop_cannot_accept_payments: 'ร้านยังไม่เปิดรับชำระเงิน',
+  digital_file_missing: 'สินค้าบางรายการยังไม่พร้อมขาย',
+  checkout_expired: 'หมดเวลาชำระเงิน กรุณาเลือกสินค้าใหม่',
+  payment_processing: 'กำลังประมวลผลการชำระเงิน กรุณารอสักครู่แล้วลองใหม่',
+  already_paid: 'คำสั่งซื้อนี้ชำระเงินแล้ว',
+  429: 'มีผู้ใช้งานมาก ลองใหม่อีกครั้ง',
+  404: 'ไม่พบรายการนี้',
+}
+
+async function api(path, body) {
+  const res = await fetch(CONFIG.api + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-publishable-api-key': CONFIG.key, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const error = new Error(ERRORS[data.code] || ERRORS[res.status] || 'ทำรายการไม่สำเร็จ กรุณาตรวจข้อมูลแล้วลองใหม่')
+    console.warn(path, res.status, data.message)
+    error.status = res.status
+    throw error
+  }
+  return data
+}
+
+// สร้าง element ด้วย textContent ข้อความจึงไม่ถูกตีความเป็น HTML
+function el(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props)
+  node.append(...children.filter((c) => c !== null && c !== undefined))
+  return node
+}
+
+const baht = (n) => `฿${Number(n).toLocaleString('th-TH')}`
+
+const run = (job) => async (event) => {
+  event?.preventDefault()
+  message.textContent = ''
+  try { await job(event) } catch (error) { message.textContent = error.message }
+}
+
+const store = {
+  get cartId() { return localStorage.getItem('cartId') },
+  set cartId(v) { v ? localStorage.setItem('cartId', v) : localStorage.removeItem('cartId') },
+}
+
+async function currentCart() {
+  if (store.cartId) {
+    try {
+      const { cart } = await api(`/store/shop/carts/${store.cartId}`)
+      if (!cart.completed) return cart
+      // สั่งซื้อไปแล้วแต่ยังไม่จ่าย ให้ไปหน้าคำสั่งซื้อ
+      const payment = await api(`/store/shop/carts/${cart.id}/payment`)
+      if (payment.status === 'awaiting') { location.search = `?order=${cart.id}`; return new Promise(() => {}) }
+    } catch (error) {
+      if (error.status !== 404) throw error
+    }
+  }
+  const { cart } = await api('/store/shop/carts', {})
+  store.cartId = cart.id
+  return cart
+}
+
+async function showShop() {
+  const fields = 'id,title,description,thumbnail,metadata,*variants,*variants.calculated_price,%2Bvariants.inventory_quantity'
+  const [{ products }, cart] = await Promise.all([
+    api(`/store/products?region_id=${shop.region_id}&limit=100&fields=${fields}`),
+    currentCart(),
+  ])
+  const cartBox = el('section', { className: 'card' })
+  const cartBar = el('div', { id: 'cart-bar' })
+  // จำนวนคงเหลือของของจัดส่ง ของดิจิทัลไม่จำกัด
+  const left = new Map(products
+    .filter((p) => p.metadata?.fulfillment_type === 'physical')
+    .flatMap((p) => p.variants.map((v) => [v.id, v.inventory_quantity || 0])))
+
+  const setItem = async (variant_id, quantity) => {
+    const { cart } = await api(`/store/shop/carts/${store.cartId}/items`, { variant_id, quantity })
+    renderCart(cartBox, cart)
+  }
+  const renderCart = (box, cart) => {
+    box.replaceChildren(el('h2', {}, 'ตะกร้า'))
+    const count = cart.items.reduce((sum, i) => sum + i.quantity, 0)
+    cartBar.hidden = !count
+    cartBar.replaceChildren(el('button', { onclick: () => box.scrollIntoView({ behavior: 'smooth' }) },
+      `ดูตะกร้า ${count} ชิ้น ${baht(cart.total)}`))
+    if (!cart.items.length) return box.append(el('p', {}, 'ยังไม่มีสินค้า'))
+    for (const item of cart.items) {
+      box.append(el('div', { className: 'row' },
+        `${item.product_title} ${item.variant_title === 'Default' ? '' : item.variant_title} × ${item.quantity} = ${baht(item.total)}`,
+        el('button', { onclick: run(() => setItem(item.variant_id, item.quantity - 1)) }, '−'),
+        el('button', {
+          disabled: item.quantity >= (left.get(item.variant_id) ?? Infinity),
+          onclick: run(() => setItem(item.variant_id, item.quantity + 1)),
+        }, '+'),
+      ))
+    }
+    if (cart.requires_shipping) box.append(el('p', {}, `ค่าส่ง ${baht(cart.shipping_fee)}`))
+    box.append(el('p', {}, el('strong', {}, `รวม ${baht(cart.total)}`)), checkoutForm(cart))
+  }
+
+  const cards = products.map((product) => {
+    const physical = product.metadata?.fulfillment_type === 'physical'
+    const soldOut = (v) => physical && !(v.inventory_quantity > 0)
+    const select = el('select', {}, ...product.variants.map((v) => el('option', { value: v.id, disabled: soldOut(v) },
+      `${v.title === 'Default' ? '' : v.title + ' '}${baht(v.calculated_price.calculated_amount)}${soldOut(v) ? ' (หมด)' : physical ? ` (เหลือ ${v.inventory_quantity})` : ''}`)))
+    const available = product.variants.find((v) => !soldOut(v))
+    if (available) select.value = available.id
+    const add = el('button', {
+      disabled: !available,
+      onclick: run(async () => {
+        const { cart } = await api(`/store/shop/carts/${store.cartId}`)
+        const line = cart.items.find((i) => i.variant_id === select.value)
+        await setItem(select.value, (line?.quantity ?? 0) + 1)
+      }),
+    }, available ? 'ใส่ตะกร้า' : 'สินค้าหมด')
+    return el('article', { className: 'card' },
+      product.thumbnail ? el('img', { src: product.thumbnail, alt: product.title }) : null,
+      el('h2', {}, product.title),
+      el('p', {}, product.description || ''),
+      el('div', { className: 'row' }, select, add))
+  })
+
+  renderCart(cartBox, cart)
+  view.replaceChildren(...cards, cartBox, cartBar)
+}
+
+function checkoutForm(cart) {
+  const input = (name, label, extra = {}) =>
+    el('label', {}, label, el('input', { name, required: true, ...extra }))
+  const auto = (name, label, autocomplete, extra = {}) => {
+    const field = input(name, label, extra)
+    field.querySelector('input').setAttribute('autocomplete', autocomplete)
+    return field
+  }
+  const address = cart.requires_shipping ? [
+    auto('first_name', 'ชื่อ', 'given-name'), auto('last_name', 'นามสกุล', 'family-name'),
+    auto('phone', 'เบอร์โทร', 'tel', { type: 'tel', minLength: 6 }),
+    auto('address_1', 'บ้านเลขที่ หมู่ ซอย ถนน', 'address-line1'),
+    auto('address_2', 'ตำบล/แขวง', 'address-line2', { required: false }),
+    auto('city', 'อำเภอ/เขต', 'address-level2'),
+    auto('province', 'จังหวัด', 'address-level1'),
+    auto('postal_code', 'รหัสไปรษณีย์ 5 หลัก', 'postal-code', { pattern: '\\d{5}', inputMode: 'numeric' }),
+  ] : []
+  const button = el('button', {}, 'ไปจ่ายเงิน')
+  return el('form', {
+    onsubmit: run(async (event) => {
+      const values = Object.fromEntries(new FormData(event.target))
+      const { email, ...shipping_address } = values
+      const here = location.origin + location.pathname
+      button.disabled = true
+      try {
+        const result = await api(`/store/shop/carts/${cart.id}/checkout`, {
+          email,
+          success_url: `${here}?order=${cart.id}&paid=1`,
+          cancel_url: `${here}?order=${cart.id}`,
+          ...(cart.requires_shipping && { shipping_address }),
+        })
+        location.href = result.checkout_url || `?order=${cart.id}`
+      } finally {
+        button.disabled = false
+      }
+    }),
+  },
+    auto('email', 'อีเมล', 'email', { type: 'email' }),
+    ...address,
+    el('p', {}, 'ถ้าจ่ายด้วย PromptPay ห้ามสแกน QR เดิมซ้ำ อาจถูกตัดเงินสองครั้ง'),
+    button)
+}
+
+const STATUS = { awaiting: 'รอการชำระเงิน', paid: 'ชำระเงินแล้ว', canceled: 'ยกเลิกแล้ว' }
+
+// ยกเลิกออเดอร์ที่ยังไม่จ่าย แล้วย้ายสินค้าไปตะกร้าใหม่เพื่อแก้ต่อได้
+async function cancelAndRestore(cartId) {
+  const { cart: old } = await api(`/store/shop/carts/${cartId}`)
+  await api(`/store/shop/carts/${cartId}/cancel`, {})
+  const { cart } = await api('/store/shop/carts', {})
+  store.cartId = cart.id
+  for (const item of old.items) {
+    try {
+      await api(`/store/shop/carts/${cart.id}/items`, { variant_id: item.variant_id, quantity: item.quantity })
+    } catch (error) {
+      console.warn('restore item', error.message)
+    }
+  }
+  location.search = ''
+}
+
+async function showOrder(cartId, justPaid) {
+  const load = () => api(`/store/shop/carts/${cartId}/payment`)
+  let payment = await load()
+  // กลับมาจากหน้าจ่ายเงิน: รอผลประมาณ 2 นาที
+  for (let i = 0; justPaid && payment.status === 'awaiting' && i < 40; i++) {
+    view.replaceChildren(el('p', {}, 'กำลังตรวจสอบการชำระเงิน กรุณาอย่าจ่ายซ้ำ...'))
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+    payment = await load()
+  }
+  if (payment.status !== 'awaiting' && store.cartId === cartId) store.cartId = null
+
+  // จ่ายได้อีกเฉพาะเมื่อมีลิงก์ และไม่ได้เพิ่งกลับมาจากการจ่ายสำเร็จ
+  const canPay = payment.status === 'awaiting' && !justPaid && payment.checkout_url
+  const refunded = payment.refunded_amount
+  const title = refunded >= payment.amount ? 'คืนเงินแล้ว' : STATUS[payment.status] || payment.status
+  const box = el('section', { className: 'card' },
+    el('h2', {}, payment.status === 'awaiting' && !canPay ? 'กำลังตรวจสอบการชำระเงิน' : title),
+    el('p', {}, `ยอด ${baht(payment.amount)}`),
+    refunded ? el('p', {}, `คืนเงินแล้ว ${baht(refunded)}`) : null,
+    el('p', {}, 'บันทึกลิงก์หน้านี้ไว้ เพื่อกลับมาดูคำสั่งซื้อ'))
+
+  if (payment.status === 'awaiting') {
+    if (!canPay) box.append(el('p', {}, 'ถ้าจ่ายไปแล้ว กรุณาอย่าจ่ายซ้ำ กลับมาตรวจอีกครั้งภายหลังหรือติดต่อร้าน'))
+    box.append(el('div', { className: 'row' },
+      canPay ? el('button', { onclick: () => { location.href = payment.checkout_url } }, 'จ่ายต่อ') : null,
+      el('button', { onclick: () => location.reload() }, 'ตรวจอีกครั้ง'),
+      canPay ? el('button', { onclick: run(() => cancelAndRestore(cartId)) }, 'ยกเลิกเพื่อแก้ตะกร้า') : null))
+  }
+
+  if (payment.status === 'paid') {
+    const { downloads } = await api(`/store/shop/carts/${cartId}/downloads`)
+    for (const file of downloads) {
+      box.append(el('p', {}, el('a', { href: file.url }, `ดาวน์โหลด ${file.filename}`)))
+    }
+    const s = payment.shipment
+    if (s) {
+      box.append(el('p', {}, `จัดส่งแล้ว: ${s.carrier} ${s.tracking_number}`))
+      if (s.tracking_url) box.append(el('p', {}, el('a', { href: s.tracking_url }, 'ติดตามพัสดุ')))
+    }
+  }
+
+  view.replaceChildren(box, el('p', {}, el('a', { href: location.pathname }, 'กลับหน้าร้าน')))
+}
+
+run(async () => {
+  document.getElementById('footer').textContent = `${CONFIG.refundPolicy}\n${CONFIG.contact}`
+  shop = (await api('/store/shop')).shop
+  document.getElementById('shop-name').textContent = shop.name
+  document.title = shop.name
+  const params = new URLSearchParams(location.search)
+  const order = params.get('order')
+  if (order) await showOrder(order, params.has('paid'))
+  else await showShop()
+})()
+</script>
+</body>
+</html>
